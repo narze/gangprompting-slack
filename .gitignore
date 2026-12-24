@@ -2,3 +2,6 @@
 __pycache__/
 downloads/
 *.bak
+github-app.pem
+github-app.id
+*.pem
