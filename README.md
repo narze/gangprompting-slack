@@ -63,6 +63,17 @@ The spec comes from `--spec-file F` (`-` for stdin) or `--spec '<json>'`. An inv
 
 [`skills/slack-card/SKILL.md`](skills/slack-card/SKILL.md) is the agent-facing guide: when to use a card, the spec format, every component and the limits, with working examples in `skills/slack-card/examples/`. To make it available to Claude Code, link it into your skills directory: `ln -s "$PWD/skills/slack-card" ~/.claude/skills/slack-card`.
 
+## GitHub App token
+
+`gh-app-token.ts` mints an installation token (valid for 1 hour) for a GitHub App, so an agent can commit and push as the app's bot account. Put the private key in `github-app.pem` and the App ID in `github-app.id` next to the script (chmod 600, both gitignored).
+
+```
+mise exec -- deno run --allow-net=api.github.com --allow-read --allow-env=HOME gh-app-token.ts token [--owner ORG] [--repo OWNER/NAME]
+mise exec -- deno run --allow-net=api.github.com --allow-read --allow-env=HOME gh-app-token.ts whoami
+```
+
+`token` prints only the token. Without `--repo` it uses the installation of `--owner` (default `eventpop`). `whoami` prints the app, bot account, git author line, installations and permissions, without secrets.
+
 ## Streaming replies
 
 `stream-start`, `stream-append` and `stream-stop` wrap `chat.startStream` / `chat.appendStream` / `chat.stopStream` (only `chat:write`). The reply appears in the thread while the agent works, with a timeline of tasks, then the final answer.
