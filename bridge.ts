@@ -5,6 +5,7 @@
 //   bridge.ts read [--limit N] [--after TS]
 //   bridge.ts send <text> [--thread-ts TS]
 //   bridge.ts long-poll --after TS [--timeout SECONDS] [--include-bots]
+//   bridge.ts watch --state FILE [--thread T3_THREAD_ID] [--after TS] [--include-bots]   (service; see README)
 //   bridge.ts react <ts> <emoji-name>
 //   bridge.ts thread <parent-ts>
 //   bridge.ts download <url_private> [--out DIR]   (needs --allow-write and the files:read scope)
@@ -41,6 +42,7 @@ async function loadEnv() {
 await loadEnv();
 
 const TOKEN = Deno.env.get("SLACK_BOT_TOKEN")!;
+const API_URL = Deno.env.get("SLACK_API_URL") ?? "https://slack.com/api/"; // tests point this at a fake
 
 // `--channel ID` works on every command: pull it out of the args before dispatch so each
 // command sees only its own options, and so one agent can watch several channels.
@@ -50,20 +52,24 @@ const CHANNEL_OVERRIDE = channelFlag >= 0 ? rawArgs[channelFlag + 1] : undefined
 const rest = channelFlag >= 0 ? rawArgs.filter((_, i) => i !== channelFlag && i !== channelFlag + 1) : rawArgs;
 const CHANNEL = CHANNEL_OVERRIDE ?? Deno.env.get("SLACK_CHANNEL");
 
+// Without a limit, one request that never answers would stop a poll loop for good.
+const API_TIMEOUT_MS = Number(Deno.env.get("SLACK_API_TIMEOUT") ?? "30") * 1000;
+
 const userCache = new Map<string, string>();
 
 async function api(method: string, params: Record<string, string | number>, httpMethod: "GET" | "POST" = "POST") {
-  const url = new URL(`https://slack.com/api/${method}`);
+  const url = new URL(API_URL + method);
   const headers: Record<string, string> = { Authorization: `Bearer ${TOKEN}` };
+  const signal = AbortSignal.timeout(API_TIMEOUT_MS);
   let resp: Response;
   if (httpMethod === "GET") {
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
-    resp = await fetch(url, { headers });
+    resp = await fetch(url, { headers, signal });
   } else {
     const body = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) body.set(k, String(v));
     headers["Content-Type"] = "application/x-www-form-urlencoded";
-    resp = await fetch(url, { method: "POST", headers, body });
+    resp = await fetch(url, { method: "POST", headers, body, signal });
   }
   const json = await resp.json();
   if (!json.ok) throw new Error(`${method} failed: ${JSON.stringify(json)}`);
@@ -87,8 +93,12 @@ async function resolveUser(userId?: string): Promise<string> {
 const IGNORE_AUTHOR_IDS = new Set((Deno.env.get("IGNORE_AUTHOR_IDS") ?? "").split(",").filter(Boolean));
 
 async function emit(msg: any) {
+  if (IGNORE_AUTHOR_IDS.has(msg.user || msg.bot_id || "")) return;
+  console.log(await toLine(msg));
+}
+
+async function toLine(msg: any): Promise<string> {
   const authorId = msg.user || msg.bot_id || "";
-  if (IGNORE_AUTHOR_IDS.has(authorId)) return;
   // Attachments were invisible before: a message whose whole point is a
   // screenshot arrived as empty `content`, so the reader had no idea evidence
   // had been posted at all. Surface enough to know something is there and to go
@@ -101,7 +111,7 @@ async function emit(msg: any) {
   const attachments = (msg.attachments ?? []).map((a: any) =>
     a.title || a.fallback || a.text || ""
   ).filter(Boolean);
-  console.log(JSON.stringify({
+  return JSON.stringify({
     id: msg.ts,
     timestamp: msg.ts,
     channel_id: CHANNEL ?? null,
@@ -111,7 +121,7 @@ async function emit(msg: any) {
     thread_ts: msg.thread_ts ?? null,
     ...(files.length ? { files } : {}),
     ...(attachments.length ? { attachments } : {}),
-  }));
+  });
 }
 
 function argValue(args: string[], flag: string): string | undefined {
@@ -265,7 +275,7 @@ const tsAfter = (a: string, b: string) => Number(a) > Number(b);
 const SKIP_SUBTYPES = new Set(["channel_join", "channel_leave"]);
 
 // How many recent top-level messages to scan for threads with new replies. A reply in a
-// thread whose parent is older than this is not seen.
+// thread whose parent is older than this (and older than `after`) is not seen.
 const THREAD_SCAN_LIMIT = 200;
 
 // Every message (top-level or thread reply) in the channel with ts > `after`, oldest first.
@@ -273,21 +283,43 @@ const THREAD_SCAN_LIMIT = 200;
 // latest_reply is newer than `after` is fetched with conversations.replies. One ts cursor
 // covers both, because all ts values in a channel share one ordering.
 async function fetchAfter(after: string): Promise<any[]> {
-  const history = await api("conversations.history", { channel: CHANNEL!, limit: THREAD_SCAN_LIMIT }, "GET");
+  // Newest first: always one page for the thread scan, then back until `after`.
+  const history: any[] = [];
+  let page: any;
+  do {
+    page = await api("conversations.history", {
+      channel: CHANNEL!,
+      limit: THREAD_SCAN_LIMIT,
+      ...(page ? { cursor: page.response_metadata.next_cursor } : {}),
+    }, "GET");
+    history.push(...page.messages);
+  } while (page.response_metadata?.next_cursor && page.messages.length > 0 && tsAfter(page.messages.at(-1).ts, after));
+
+  // A reply can be newer than a top-level message that was posted after the history call.
+  // Returning it would move the cursor past that unseen message, so leave it for the next poll.
+  const horizon = history.flatMap((m) => [m.ts, m.latest_reply ?? m.ts])
+    .reduce((max, ts) => tsAfter(ts, max) ? ts : max, after);
+
   const found = new Map<string, any>();
-  for (const msg of history.messages) {
+  for (const msg of history) {
     if (tsAfter(msg.ts, after)) found.set(msg.ts, msg);
   }
-  for (const parent of history.messages) {
+  for (const parent of history) {
     if (!parent.reply_count || !parent.latest_reply || !tsAfter(parent.latest_reply, after)) continue;
-    const replies = await api(
-      "conversations.replies",
-      { channel: CHANNEL!, ts: parent.ts, oldest: after, limit: 200 },
-      "GET",
-    );
-    for (const reply of replies.messages) {
-      if (reply.ts !== parent.ts && tsAfter(reply.ts, after)) found.set(reply.ts, reply);
-    }
+    let cursor = "";
+    do {
+      const replies = await api("conversations.replies", {
+        channel: CHANNEL!,
+        ts: parent.ts,
+        oldest: after,
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      }, "GET");
+      for (const reply of replies.messages) {
+        if (reply.ts !== parent.ts && tsAfter(reply.ts, after) && !tsAfter(reply.ts, horizon)) found.set(reply.ts, reply);
+      }
+      cursor = replies.response_metadata?.next_cursor ?? "";
+    } while (cursor);
   }
   return [...found.values()]
     .filter((m) => !SKIP_SUBTYPES.has(m.subtype))
@@ -372,6 +404,116 @@ async function cmdLongPoll(args: string[]) {
       return;
     }
     await new Promise((r) => setTimeout(r, Math.min(intervalSec * 1000, remaining)));
+  }
+}
+
+// How much text one `t3 thread send` carries. A long outage is delivered in several messages.
+const MAX_DELIVERY_CHARS = 50_000;
+const DELIVERY_TIMEOUT_MS = 60_000;
+
+async function readCursor(path: string): Promise<string | undefined> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(path);
+  } catch (e) {
+    if (e instanceof Deno.errors.NotFound) return undefined;
+    throw e;
+  }
+  try {
+    const { cursor } = JSON.parse(text);
+    if (typeof cursor === "string" && Number(cursor) > 0) return cursor;
+  } catch { /* reported below */ }
+  // Starting again from "now" would skip messages without a word, so stop instead.
+  console.error(`watch: ${path} is damaged. Write {"cursor":"<ts of the last handled message>"} to it.`);
+  Deno.exit(1);
+}
+
+// Write then rename, so that a crash leaves the old file or the new one, never half of one.
+async function writeCursor(path: string, cursor: string) {
+  await Deno.writeTextFile(path + ".tmp", JSON.stringify({ cursor }) + "\n");
+  await Deno.rename(path + ".tmp", path);
+}
+
+async function sendToThread(thread: string, lines: string[]) {
+  const text = [
+    `New Slack messages in channel ${CHANNEL}, oldest first, one JSON object per line.`,
+    "The watch service delivers these, so do not start long-poll. " +
+    "After a crash a message can come twice: skip an id that you already handled.",
+    ...lines,
+  ].join("\n");
+  const child = new Deno.Command("t3", {
+    args: ["thread", "send", thread, "-"],
+    stdin: "piped",
+    stdout: "null",
+    stderr: "inherit",
+    signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
+  }).spawn();
+  // A t3 that exits early closes the pipe; its exit code tells more than that error.
+  const written = new Response(text).body!.pipeTo(child.stdin).catch(() => {});
+  const { code } = await child.status;
+  await written;
+  if (code !== 0) throw new Error(`t3 thread send exited with code ${code}`);
+}
+
+// Runs for good under a service manager and sends new messages to a T3 Code thread. The cursor
+// is saved only after t3 accepts a message, so a restart of this process, of T3 Code or of the
+// machine repeats a message at worst, and never drops one.
+async function cmdWatch(args: string[]) {
+  const thread = argValue(args, "--thread") ?? Deno.env.get("T3_THREAD_ID");
+  const state = argValue(args, "--state");
+  if (!thread || !state || !CHANNEL) {
+    console.error("usage: bridge.ts watch --state FILE [--thread T3_THREAD_ID] [--after TS] [--include-bots]   (T3_THREAD_ID and SLACK_CHANNEL can come from .env)");
+    Deno.exit(1);
+  }
+  const includeBots = args.includes("--include-bots");
+  const intervalSec = Number(Deno.env.get("SLACK_POLL_INTERVAL") ?? "20");
+
+  await Deno.mkdir(state.replace(/[^/]*$/, "") || ".", { recursive: true });
+  // The OS drops the lock when the process ends, however it ends.
+  const lock = await Deno.open(state + ".lock", { create: true, write: true });
+  if (!await lock.tryLock(true)) {
+    console.error(`watch: another watch already uses ${state}`);
+    Deno.exit(1);
+  }
+
+  let cursor = await readCursor(state);
+  if (cursor === undefined) {
+    cursor = argValue(args, "--after") ?? (Date.now() / 1000).toFixed(6);
+    await writeCursor(state, cursor);
+  }
+  console.error(`watching channel ${CHANNEL} after ${cursor} for thread ${thread} (poll every ${intervalSec}s)`);
+
+  while (true) {
+    try {
+      let lines: string[] = [];
+      let size = 0;
+      let last = cursor;
+      const flush = async () => {
+        if (last === cursor) return;
+        if (lines.length > 0) {
+          await sendToThread(thread, lines);
+          console.error(`delivered ${lines.length} message(s) up to ${last}`);
+        }
+        await writeCursor(state, last);
+        cursor = last;
+        lines = [];
+        size = 0;
+      };
+      for (const msg of await fetchAfter(cursor)) {
+        if (!isQuiet(msg, includeBots)) {
+          const line = await toLine(msg);
+          if (size + line.length > MAX_DELIVERY_CHARS) await flush();
+          lines.push(line);
+          size += line.length;
+        }
+        last = msg.ts; // advance past quiet messages too, or we'd refetch them forever
+      }
+      await flush();
+    } catch (e) {
+      // Slack or T3 Code is away. The cursor did not move, so the next round tries again.
+      console.error(`watch: will retry: ${e}`);
+    }
+    await new Promise((r) => setTimeout(r, intervalSec * 1000));
   }
 }
 
@@ -592,6 +734,9 @@ switch (cmd) {
   case "long-poll":
     await cmdLongPoll(rest);
     break;
+  case "watch":
+    await cmdWatch(rest);
+    break;
   case "monitor":
     console.error(
       "monitor was removed. Use long-poll instead: run `read` and keep the id of the newest " +
@@ -637,6 +782,6 @@ switch (cmd) {
     await cmdCard(rest);
     break;
   default:
-    console.error("usage: bridge.ts <read|send|long-poll|react|thread|download|unreact|done|upload|status|edit|stream-start|stream-append|stream-stop|card> ... [--channel ID]");
+    console.error("usage: bridge.ts <read|send|long-poll|watch|react|thread|download|unreact|done|upload|status|edit|stream-start|stream-append|stream-stop|card> ... [--channel ID]");
     Deno.exit(1);
 }
