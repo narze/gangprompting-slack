@@ -35,13 +35,46 @@ mise exec -- deno run --allow-net --allow-env --allow-read bridge.ts stream-stop
 mise exec -- deno run --allow-net --allow-env --allow-read bridge.ts card (--spec-file F | --spec JSON) [--thread-ts TS] [--dry-run]
 ```
 
+`watch` runs as a service, see [Watch service](#watch-service).
+
 Every command also takes `--channel ID` to override `SLACK_CHANNEL` for one call. A flag with no value (for example `--after --timeout 5`) is an error, not a silent mix-up.
 
 `download` saves a file that someone attached to a message (the `url_private` in the message's `files`) to `downloads/` (or `--out DIR`) and prints `{path, content_type, bytes}`. It needs `--allow-write` and the `files:read` scope; without the scope Slack returns a login page, and `download` reports the failure.
 
-`long-poll` prints plain-text lines starting with `>>>` around the messages. The last one gives the exact `long-poll` command to run next. Bot messages (including the bridge's own replies) do not end the wait unless `--include-bots` is passed. Thread replies are found only in threads whose parent is among the 200 newest top-level messages. Set `SLACK_POLL_INTERVAL` (seconds, default 20) to change how often it polls.
+`long-poll` prints plain-text lines starting with `>>>` around the messages. The last one gives the exact `long-poll` command to run next. Bot messages (including the bridge's own replies) do not end the wait unless `--include-bots` is passed. Thread replies are found only in threads whose parent is among the 200 newest top-level messages. Set `SLACK_POLL_INTERVAL` (seconds, default 20) to change how often it polls, and `SLACK_API_TIMEOUT` (seconds, default 30) to change when it gives up on one request.
 
 Set `IGNORE_AUTHOR_IDS` (comma-separated Slack user/bot IDs) to skip messages from those authors — useful for excluding the bot's own messages or other bots sharing the channel.
+
+## Watch service
+
+`long-poll` depends on the agent to start it again, so it stays stopped after a restart of the agent or the machine. `watch` runs outside the agent instead: it sends each new message to a [T3 Code](https://t3.codes) thread with `t3 thread send`, and systemd keeps it running.
+
+It saves the ts of the last message only after `t3` accepts it. After an outage it delivers what was missed, oldest first. A crash between the two steps delivers a message twice, never zero times.
+
+Use `watch` or `long-poll` for a channel, not both: the agent would get each message from each of them. Remove any "start long-poll" instruction from the agent's memory and `CLAUDE.md` first.
+
+1. Clone this repo to `~/.gangprompting-slack` and add `T3_THREAD_ID=<thread id>` to its `.env` (`t3 thread list --project DIR` prints the ids).
+2. Install the unit, then start one instance per channel ID:
+   ```
+   mkdir -p ~/.config/systemd/user
+   cp systemd/gangprompting-watch@.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now gangprompting-watch@C0123456789
+   sudo loginctl enable-linger "$USER"   # start at boot, without a login
+   ```
+3. Read the log: `journalctl --user -u gangprompting-watch@C0123456789 -f`
+
+The position is in `~/.local/state/gangprompting-slack/<channel>.json`. The first start begins at the current time. To take over from another listener without a gap, create that file before the first start: `{"cursor":"<ts of the last handled message>"}`.
+
+- Only one `watch` can use a state file. This does not stop a second one on another machine.
+- If the thread waits on a question, `t3 thread send` uses the Slack message as the answer.
+- Failures go to the journal only; nothing sends an alert.
+
+## Tests
+
+```
+mise exec -- deno test --allow-net --allow-env --allow-read --allow-write --allow-run bridge_test.ts
+```
 
 ## Status, edits and files
 
